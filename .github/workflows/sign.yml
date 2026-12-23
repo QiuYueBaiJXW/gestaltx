@@ -1,0 +1,173 @@
+# GestaltX 重签名：GitHub 云端 Mac 上用分发证书 + Ad Hoc 描述文件重签上游 IPA。
+# 触发：只手动 Run workflow（workflow_dispatch）。
+# 签名：Apple Distribution 证书（IOS_DIST_P12，分发证书 7292RVWXNM，与 Erosion /
+#   GlassForSlabs / HentaiPark / Facet 同一张）+ 两个 Ad Hoc 描述文件：
+#   主 App（IOS_PROV_PROFILE_GESTALTX，App ID com.qiuyuebai.gestaltx，描述文件
+#   「GestaltX Ad Hoc」）与分享扩展（IOS_PROV_PROFILE_GESTALTX_SHARE，App ID
+#   com.qiuyuebai.gestaltx.ShareExtension，描述文件「GestaltX Share Ad Hoc」）。
+# 做法：解压仓库根目录 GestaltX.ipa（上游 huami1314/GestaltX v1.2.4 包，原包名
+#   com.huami.gestultx / com.huami.gestultx.ShareExtension），把主 App 与扩展的
+#   CFBundleIdentifier 改成自己的包名，先用扩展描述文件的完整 Entitlements 签
+#   GestaltXShare.appex 并嵌入其描述文件，再用主描述文件的完整 Entitlements 签
+#   App 本体。作者要求：主 App 与分享扩展共用至少一个 App Group
+#   （group.com.qiuyuebai.gestaltx，运行时自动检测），描述文件里必须带。
+#   打包成 ota/GestaltX-signed.ipa，生成 ota/manifest.plist（IPA URL 指向
+#   自托管 Funnel），最后把 ota/ 提交回 main。
+name: Resign IPA (Ad Hoc)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - name: Select Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install signing certificate
+        env:
+          P12_B64: ${{ secrets.IOS_DIST_P12 }}
+          P12_PASS: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          echo "$P12_B64" | base64 -d > /tmp/dist.p12
+          security create-keychain -p "" build.keychain
+          security set-keychain-settings -lut 3600 build.keychain
+          security unlock-keychain -p "" build.keychain
+          security import /tmp/dist.p12 -k build.keychain -P "$P12_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" build.keychain
+          security list-keychains -d user -s build.keychain
+          security find-identity -v -p codesigning build.keychain
+
+      - name: Install provisioning profiles
+        env:
+          PROV_B64: ${{ secrets.IOS_PROV_PROFILE_GESTALTX }}
+          PROV_SHARE_B64: ${{ secrets.IOS_PROV_PROFILE_GESTALTX_SHARE }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROV_B64" | base64 -d > "$HOME/Library/MobileDevice/Provisioning Profiles/gestaltx_adhoc.mobileprovision"
+          echo "$PROV_SHARE_B64" | base64 -d > "$HOME/Library/MobileDevice/Provisioning Profiles/gestaltx_share_adhoc.mobileprovision"
+          ls -la "$HOME/Library/MobileDevice/Provisioning Profiles/"
+
+      - name: Unpack IPA and retarget bundle IDs
+        run: |
+          rm -rf build && mkdir -p build
+          ditto -x -k GestaltX.ipa build/unpacked
+          APP=$(ls -d build/unpacked/Payload/*.app)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Found app: $APP"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.qiuyuebai.gestaltx" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          APPEX="$APP/PlugIns/GestaltXShare.appex"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.qiuyuebai.gestaltx.ShareExtension" "$APPEX/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APPEX/Info.plist"
+          ls -la "$APP" "$APPEX"
+
+      - name: Sign extension, app and package IPA (Ad Hoc)
+        run: |
+          APP="$APP"
+          APPEX="$APP/PlugIns/GestaltXShare.appex"
+          PROFILES="$HOME/Library/MobileDevice/Provisioning Profiles"
+          extract_entitlements() {
+            python3 - "$1" "$2" <<'PYEOF'
+          import plistlib, sys
+          data = open(sys.argv[1], "rb").read()
+          start = data.find(b'<?xml')
+          end = data.rfind(b'</plist>') + len(b'</plist>')
+          pl = plistlib.loads(data[start:end])
+          with open(sys.argv[2], "wb") as f:
+              plistlib.dump(pl["Entitlements"], f)
+          print("Entitlements from", sys.argv[1], ":", pl["Entitlements"])
+          PYEOF
+          }
+          extract_entitlements "$PROFILES/gestaltx_share_adhoc.mobileprovision" /tmp/share.entitlements
+          extract_entitlements "$PROFILES/gestaltx_adhoc.mobileprovision" /tmp/full.entitlements
+          # 先签分享扩展
+          rm -rf "$APPEX/_CodeSignature" "$APPEX/embedded.mobileprovision"
+          cp "$PROFILES/gestaltx_share_adhoc.mobileprovision" "$APPEX/embedded.mobileprovision"
+          codesign --force --sign "Apple Distribution" --entitlements /tmp/share.entitlements --generate-entitlement-der --timestamp=none "$APPEX"
+          codesign -d --entitlements :- "$APPEX"
+          # 再签 App 本体（无内嵌 framework；若以后有，先逐个签）
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" \( -name "*.framework" -o -name "*.dylib" \) -print0 |
+              sort -z -r |
+              while IFS= read -r -d '' item; do
+                echo "Signing $item"
+                codesign --force --sign "Apple Distribution" --timestamp=none "$item"
+              done
+          fi
+          rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+          cp "$PROFILES/gestaltx_adhoc.mobileprovision" "$APP/embedded.mobileprovision"
+          codesign --force --sign "Apple Distribution" --entitlements /tmp/full.entitlements --generate-entitlement-der --timestamp=none "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --entitlements :- "$APP"
+          mkdir -p ota
+          rm -rf build/Payload && mkdir build/Payload
+          cp -r "$APP" build/Payload/
+          cd build && zip -9r ../ota/GestaltX-signed.ipa Payload
+          cd ..
+          ls -la ota/
+
+      - name: Generate OTA manifest
+        run: |
+          cat > ota/manifest.plist <<'PLISTEOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>https://oesp.tail15a791.ts.net/gestaltx/GestaltX.ipa</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>com.qiuyuebai.gestaltx</string>
+                  <key>bundle-version</key>
+                  <string>1.2.4</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>GestaltX</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          PLISTEOF
+          cat ota/manifest.plist
+
+      - name: Upload signed IPA artifact (fallback if the commit-back step fails)
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: gestaltx-signed
+          path: ota/GestaltX-signed.ipa
+          retention-days: 30
+
+      - name: Commit OTA files to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add ota/GestaltX-signed.ipa ota/manifest.plist
+          git commit -m "更新 OTA 安装包：GestaltX 1.2.4 (12230121)（重签名）" || echo "nothing to commit"
+          git push origin HEAD:main
